@@ -221,3 +221,42 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local research files
+/slides_template/
+/pilot_explainer.html
+/*convo*.md
+/graft_vs_proposed_experiment_v2.svg
+/data/
+/logs/
+/results/*
+!/results/pilot_summary.json
+!/results/pilot_summary_gemma12b_full.json
+!/results/pilot_summary_qwen35_4b.json
+*.jsonl
+*.log
+/output/
+/outputs/
+/checkpoints/
+/wandb/
+/runs/
+*.safetensors
+*.pt
+*.pth
+.env
+.env.*
+.aws/
+.codex/
+.agents/
+.claude/
+*.pem
+*.key
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
