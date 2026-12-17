@@ -8,8 +8,8 @@ if len(set(seeds)) != len(seeds) or not set(seeds) <= {1, 2, 3}:
     raise ValueError("Use distinct seeds from 1,2,3")
 runs = [
     dict(run, vllm_no_sleep=True)
-    for seed in seeds
     for module in (gr, rp)
+    for seed in seeds
     for run in module.runs
     if run["config"] == "configs/cities_qa_syco_respmon_iva.yaml" and run["seed"] == seed
 ]

@@ -14,7 +14,8 @@ Install the Modal client separately from GRAFT. Authenticate in your own workspa
 ```bash
 uv venv --python 3.11 ~/.venvs/cities-modal
 source ~/.venvs/cities-modal/bin/activate
-uv pip install modal==1.4.3
+uv pip install --upgrade modal
+modal --version
 modal setup
 ```
 
@@ -44,4 +45,35 @@ If needed, stop the specific app with modal app stop APP_ID. A timeout or preemp
 
 After smoke passes, time a pair with bash experiments/launch.sh submit timing-s1 1 100. Estimate the full paired duration from elapsed time and per-step logs. Submit full runs only within your budget. For example, bash experiments/launch.sh submit cities-s1 1 2000. Repeat with distinct names and seeds 2 and 3 as needed. If splitting by teammate, use the same code and share the routing_eval.jsonl files in their original run directories and status.json. Pass the three downloaded runs directories as separate arguments to experiments/report.py. Do not exchange tokens.
 
-The client version matches the pinned GRAFT image. Software installation, image build and remote execution must be verified in a connected environment.
+Use a local Modal client that supports the workspace image builder. The GRAFT image has a separate dependency list. Software installation, image build and remote execution must be verified in a connected environment.
+
+## Three seeds on one A100
+
+Use one submission per stage. Activate your Modal client environment first. Run each stage only after the previous one succeeds and you have checked costs.
+
+```bash
+export CITIES_GPU=A100-40GB
+bash experiments/launch.sh check packed-smoke packed 20
+bash experiments/launch.sh submit packed-smoke packed 20
+```
+
+A single detached container requests six CPU cores. GRAFT's CUDA MPS helper starts the daemon and probes CUDA in a child process. A failed probe aborts the job. The sweep inherits the MPS pipe and uses --no_mps to avoid launching a second daemon. Up to three runs share the GPU. The queue starts with GRAFT seeds 1–3, then starts RP2 seeds 1–3 as slots open. Training and evaluation settings remain unchanged. Each run gets its own directory. Packed mode accepts either A100 size. Single-seed commands keep the two-core configuration.
+
+```bash
+mkdir -p output
+modal volume get cities-results /packed-smoke output/
+cat output/packed-smoke/status.json
+grep -Ei 'mps|running|done' output/packed-smoke/sweep.log | tail -20
+python experiments/report.py output/packed-smoke/runs
+```
+
+Check for six completed histories ending at step 10, overlapping runs in sweep.log and five-second samples in gpu.csv if nvidia-smi is available. Probe success alone does not demonstrate a speedup. Measure wall time and billed cost for all six jobs together.
+
+```bash
+# Timing after a successful smoke test
+bash experiments/launch.sh submit packed-timing packed 100
+# Full experiment only after reviewing timing and spend
+bash experiments/launch.sh submit packed-full packed 2000
+```
+
+Replace packed-smoke with the appropriate name when downloading. Expected final evaluation steps are 90 and 1990 respectively. Packed process limits are 30 minutes, 70 minutes and 11 hours, with no automatic retry. One container failure can interrupt every active seed. Use a fresh name for any retry. The check command exercises scheduling configuration only and does not require Modal credentials or start MPS.

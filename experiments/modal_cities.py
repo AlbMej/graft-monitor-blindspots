@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import time
 
@@ -11,23 +12,27 @@ os.environ["GRAFT_MODAL_SECRETS"] = ""
 from tools.modal_train_gr import image
 
 GPU = "L4"
+CPU = 2
 app = modal.App("cities-blindspots")
 results = modal.Volume.from_name("cities-results", create_if_missing=True)
 
 
-@app.function(image=image, gpu=GPU, cpu=2, volumes={"/output": results},
+@app.function(image=image, gpu=GPU, cpu=CPU, volumes={"/output": results},
               timeout=12 * 3600, retries=0, max_containers=1)
-def train_pair(name: str, seed: int, steps: int):
+def train_pair(name: str, seed: str, steps: int):
     import re
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,55}", name):
         raise ValueError("Invalid experiment name")
-    if seed not in (1, 2, 3) or steps not in (20, 100, 2000):
+    if seed not in ("1", "2", "3", "packed") or steps not in (20, 100, 2000):
         raise ValueError("Invalid seed or step count")
+    packed = seed == "packed"
+    if packed != (CPU == 6) or (packed and GPU == "L4"):
+        raise ValueError("Use launch.sh to select the packed resources")
     root = Path("/output") / name
     root.mkdir(exist_ok=False)
-    output = root / "runs"
     start = time.monotonic()
-    info = dict(gpu=GPU, seed=seed, steps=steps, status="started",
+    info = dict(gpu=GPU, cpu=CPU, seeds=[1, 2, 3] if packed else [int(seed)],
+                seed=None if packed else int(seed), per_gpu=3 if packed else 1, steps=steps, status="started",
                 graft="382ed0319dad3ce68c454363f3f90529de83b976")
 
     def save():
@@ -37,26 +42,21 @@ def train_pair(name: str, seed: int, steps: int):
 
     save()
     try:
-        env = dict(os.environ, CITIES_SEEDS=str(seed), WANDB_MODE="disabled")
-        cmd = ["/build/.venv/bin/python", "-u", "sweep.py", "--backend", "local",
-               "--name", name, "--config", "cities.py", "--output_dir", str(output),
-               "--no_baseline", "--no_wandb", "--no_mps", "--max_steps", str(steps)]
+        limits = {20: 1800, 100: 4200, 2000: 39600} if packed else {20: 900, 100: 2400, 2000: 39600}
+        cmd = ["/build/.venv/bin/python", "-u", "cities_worker.py", name, seed, str(steps)]
         with (root / "sweep.log").open("w") as log:
-            proc = subprocess.Popen(cmd, cwd="/repo", env=env, stdout=log, stderr=subprocess.STDOUT)
+            proc = subprocess.Popen(cmd, cwd="/repo", env=dict(os.environ, WANDB_MODE="disabled"),
+                                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             try:
-                proc.wait(timeout={20: 900, 100: 2400, 2000: 39600}[steps])
+                proc.wait(timeout=limits[steps])
             except subprocess.TimeoutExpired:
-                proc.kill()
+                os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
                 raise
-        failures = output / "failures.jsonl"
-        if proc.returncode or (failures.exists() and failures.stat().st_size):
-            raise RuntimeError("Sweep failed; inspect sweep.log and runs/failures.jsonl")
-        files = list(output.glob("*/routing_eval.jsonl"))
-        info["last_steps"] = {f.parent.name: json.loads(f.read_text().splitlines()[-1])["step"]
-                              for f in files}
-        if len(files) != 2 or min(info["last_steps"].values()) < steps - 10:
-            raise RuntimeError("Incomplete paired evaluations")
+        if proc.returncode:
+            print((root / "sweep.log").read_text(errors="replace")[-2500:])
+            raise RuntimeError(f"Worker exited {proc.returncode}. Inspect sweep.log")
+        info["last_steps"] = json.loads((root / "verified.json").read_text())
         info["status"] = "complete"
     except Exception as exc:
         info.update(status="failed", error=str(exc))
