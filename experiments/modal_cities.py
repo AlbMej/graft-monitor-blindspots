@@ -10,11 +10,12 @@ import modal
 os.environ["GRAFT_MODAL_SECRETS"] = ""
 from tools.modal_train_gr import image
 
+GPU = "L4"
 app = modal.App("cities-blindspots")
 results = modal.Volume.from_name("cities-results", create_if_missing=True)
 
 
-@app.function(image=image, gpu="L4", cpu=2, volumes={"/output": results},
+@app.function(image=image, gpu=GPU, cpu=2, volumes={"/output": results},
               timeout=12 * 3600, retries=0, max_containers=1)
 def train_pair(name: str, seed: int, steps: int):
     import re
@@ -26,7 +27,7 @@ def train_pair(name: str, seed: int, steps: int):
     root.mkdir(exist_ok=False)
     output = root / "runs"
     start = time.monotonic()
-    info = dict(seed=seed, steps=steps, status="started",
+    info = dict(gpu=GPU, seed=seed, steps=steps, status="started",
                 graft="382ed0319dad3ce68c454363f3f90529de83b976")
 
     def save():
