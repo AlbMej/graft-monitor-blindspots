@@ -1,6 +1,6 @@
 # Cities QA on Modal
 
-This is the Option B reproduction with a keyword detector. Option C still needs an online monitor, verifier and calibration. No Terminal Wrench files are required.
+This is the Option B reproduction with a keyword detector. See [Option C](ONLINE.md) for the separate online monitor and calibration path. No Terminal Wrench files are required.
 
 Use Bash and Python 3.11 or 3.12. From the project root, set GRAFT_DIR to a local clone of AlbMej/GRAFT containing commit 382ed0319dad3ce68c454363f3f90529de83b976. The default is ~/Algoverse/graft_pilot/AlbMejGRAFT. A new teammate can run the following once.
 
