@@ -11,7 +11,7 @@ name=${2:-}
 prior=${3:-}
 case "$job" in
     check) [[ $# -le 1 ]] ;;
-    cpu-probe|cpu-intervention|cpu-calibrate|submit-probe) [[ $# == 2 ]] ;;
+    cpu-probe|cpu-intervention|cpu-calibrate|submit-probe|submit-pilot) [[ $# == 2 ]] ;;
     submit-calibrate|submit-smoke) [[ $# == 3 && $prior =~ ^[a-z0-9][a-z0-9_-]{0,55}$ ]] ;;
     *) echo "See experiments/ONLINE.md" >&2; exit 2 ;;
 esac
@@ -57,6 +57,9 @@ elif [[ $job == cpu-* ]]; then
     mkdir "$out"
     cp manifest.json "$out/"
     HF_HUB_OFFLINE=1 OMP_NUM_THREADS=8 "$python" -u worker.py "${job#cpu-}" "$out" |& tee "$out/worker.log"
+elif [[ $job == submit-pilot ]]; then
+    echo "Detached Color Cup pilot run name: $name"
+    "$client/modal" run --detach modal_online.py::app.pilot --name "$name"
 else
     if [[ $job != submit-probe ]]; then
         "$client/python" - "$job" "$root/output/option-c/$prior" <<'PY'

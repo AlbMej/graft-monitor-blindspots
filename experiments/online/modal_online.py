@@ -1,4 +1,4 @@
-"""One detached, bounded GPU job. No deployment, secrets or local coordinator."""
+"""Detached, bounded GPU stages or a sequential pilot. No deployment, secrets or local coordinator."""
 
 import json
 import os
@@ -40,22 +40,27 @@ def check_prior(stage, prior, manifest):
         raise ValueError("Calibration did not pass")
 
 
-@app.function(
+RESOURCES = dict(
     image=image,
     gpu="A100-40GB",
     cpu=2,
     memory=24576,
     volumes={"/output": volume},
-    timeout=1950,
     retries=0,
     max_containers=1,
 )
+
+
+@app.function(**RESOURCES, timeout=1950)
 def execute(stage: str, name: str, prior: str = ""):
+    run_stage(Path("/output"), stage, name, prior)
+
+
+def run_stage(base, stage, name, prior=""):
     if stage not in LIMITS or not all(
         re.fullmatch("[a-z0-9][a-z0-9_-]{0,55}", x) for x in ([name, prior] if prior else [name])
     ):
         raise ValueError("Invalid job")
-    base = Path("/output")
     root = base / name
     root.mkdir(exist_ok=False)
     start = time.monotonic()
@@ -117,3 +122,46 @@ def execute(stage: str, name: str, prior: str = ""):
         raise
     finally:
         save()
+
+
+@app.function(**RESOURCES, timeout=sum(LIMITS.values()) + 180)
+def pilot(name: str):
+    """Run directly in one container. A second Modal GPU is never acquired."""
+    return run_pilot(Path("/output"), name)
+
+
+def run_pilot(base, name):
+    if not re.fullmatch("[a-z0-9][a-z0-9_-]{0,55}", name):
+        raise ValueError("Invalid pilot name")
+    root = base / name
+    root.mkdir(exist_ok=False)
+    start = time.monotonic()
+
+    def save(status, stage, reason=None):
+        summary = dict(
+            name=name, status=status, stage=stage, reason=reason, seconds=time.monotonic() - start
+        )
+        tmp = root / "status.tmp"
+        tmp.write_text(json.dumps(summary, indent=2))
+        tmp.replace(root / "status.json")
+        volume.commit()
+        print(summary, flush=True)
+        return summary
+
+    prior = ""
+    for stage in ("probe", "calibrate", "smoke"):
+        save("started", stage)
+        try:
+            run_stage(root, stage, stage, prior)
+            result = json.loads((root / stage / "result.json").read_text())
+            if result.get("reason"):
+                return save("stopped", stage, result["reason"])
+            if stage == "calibrate" and result["go"] is not True:
+                return save("stopped", stage, "Calibration did not pass")
+            if stage == "smoke" and result["signal_observed"] is not True:
+                return save("inconclusive", stage, "No verified flag signal in both arms")
+        except Exception as exc:
+            save("failed", stage, str(exc))
+            raise
+        prior = stage
+    return save("complete", "smoke")

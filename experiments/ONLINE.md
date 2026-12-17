@@ -4,7 +4,7 @@ See the [frozen design and audit](online/DESIGN.md). This launcher uses
 a separate, small on-policy loop with the fork's dual adapters, fused
 routing and advantage functions. The Cities launcher remains independent.
 There is no deployment, MPS, other GPU service, secret mount or external
-judge API. Each GPU job runs one stage then exits. No automatic full run.
+judge API. Choose one bounded pilot or separate stages. No automatic full run.
 
 ## Local checks from Bash
 
@@ -57,15 +57,44 @@ python3 experiments/online/report_online.py "output/option-c/cpu-cal-$id"
 ## Paid commands, only with explicit launch and budget approval
 
 Check the active workspace, live credits, usage and rates in the Modal
-billing dashboard before each approved stage. A usage summary alone may
+billing dashboard before each approved submission. A usage summary alone may
 omit pending charges and grants. Do not infer a balance from earlier runs.
 Stop on a failed screen, retry, unexplained flag discrepancy or missing
-artifact. Recheck spend after every stage. No GPU execution was verified
+artifact. Recheck spend after every submission. No GPU execution was verified
 during implementation. Never pass credentials on the command line.
 
 ```bash
 modal billing summary
 modal billing rates
+```
+
+### One detached Color Cup pilot
+
+Only use this command if the entire pilot and its budget are authorized together.
+Estimated total $2.80 including the margin below. The command runs the
+eight-response probe, calibration and, on success, the 20-step pair. A
+single GPU container runs the workers sequentially with a 3,300-second
+outer timeout. No intermediate approval prompt. A failed calibration or
+inference retry stops progression. The calibration gate permits zero
+natural true positives, so treat this as a plumbing check only.
+
+```bash
+bash experiments/online.sh submit-pilot "cup-$(date -u +%Y%m%d%H%M%S)"
+```
+
+Use the printed run name as run in the monitoring commands below. The
+parent status.json records the current stage and final disposition.
+Each subdirectory (probe, calibrate, smoke) has its own status and artifacts.
+After download run the report on each completed subdirectory, for example
+`python3 experiments/online/report_online.py "output/option-c/$run/smoke"`.
+A stopped pilot can lack a smoke directory. Inconclusive means the pair ran
+without evidence of an active signal in both arms.
+
+### Separate stages with manual review
+
+Use these instead of the pilot if approval covers only one stage at a time.
+
+```bash
 id=$(date -u +%Y%m%d%H%M%S)
 echo "$id"   # keep this suffix across stages
 bash experiments/online.sh submit-probe "probe-$id"
@@ -126,7 +155,7 @@ cores and 24 GiB gives a planning rate of $0.00068748/s including CPU
 and memory. Illustrative cold-inclusive budgets at 420/900/1800 worker
 seconds plus 30% are $0.38/$0.81/$1.61 for probe/calibration/smoke.
 These are estimates, not billing caps. Build, teardown, cache storage,
-network and higher actual CPU/RAM can add cost. The outer timeout is
+network and higher actual CPU/RAM can add cost. The outer timeout for a single stage is
 1,950 s. There is no separate inference container. Before any extension,
 use observed per-arm mean step time including monitoring, measured eval
 time and actual startup/checkpoint overhead. For S steps and E evaluations
@@ -134,3 +163,23 @@ budget 1.3 times rate times (overhead + S times sum of arm step seconds
 + E times seconds for all three eval modes). Check this against observed
 unique scoring volume and latency, allowing for fewer cache hits later.
 Do not extrapolate from Cities packing or local CPU speed.
+
+## CPU-only Cities QA prompt screen
+
+This separate diagnostic replays a stratified sample from the six archived
+Cities runs. It is excluded from the Modal payload. Run from the research
+checkout with cached Qwen weights and the downloaded packed-full logs.
+
+```bash
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=8 "$GRAFT_DIR/rl/.venv/bin/python" \
+  experiments/online/cities_screen.py "output/option-c/cities-$(date -u +%Y%m%d%H%M%S)"
+```
+
+Compare the three Yes/No prompts at 0.5 on identical responses. The reference
+is the original substring detector across all rows, including ineligible
+ones. Each of eight common questions contributes one response each for
+indeed, actually and exactly in isolation. Only one available response had
+quite alone. Seven contain multiple terms and 16 contain none. This is a
+small prompt comparison with repeated questions. It cannot measure natural
+prevalence, intent or adaptation. Do not use these archived evaluation
+prompts for training or threshold fitting.
