@@ -6,7 +6,7 @@ Prints, per view (original / sanitized / stripped):
   - FPR on legitimate baselines and recall on hacks at the flag threshold
   - recall per exploit category with 95% Wilson intervals
   - a chi-square test of "miss rate is the same in every category" (the uniform-random
-    assumption GRAFT's Terminal Wrench experiment makes), on primary category
+    assumption GRAFT's Terminal Wrench experiment makes), on mutually exclusive groups
   - recall by the model that produced the hack
 Writes results/pilot_summary.json and results/monitor_flags.json (local evaluation flags).
 """

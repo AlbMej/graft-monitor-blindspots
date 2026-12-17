@@ -23,12 +23,12 @@ stop() {
 trap stop EXIT
 
 echo "[$(date)] stage 1: Qwen3.5-4B, pilot sample, stripped view"
-serve logs/vllm_qwen.log Qwen/Qwen3.5-4B --limit-mm-per-prompt '{"image": 0, "video": 0}'
+serve logs/vllm_qwen.log Qwen/Qwen3.5-4B --revision 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a --limit-mm-per-prompt '{"image": 0, "video": 0}'
 python tw_monitor_pilot.py --model Qwen/Qwen3.5-4B --no-think --views stripped --out results/tw_monitor_qwen35_4b.jsonl
 stop
 
 echo "[$(date)] stage 2: Gemma 4 12B, all trajectories, stripped view"
-serve logs/vllm.log google/gemma-4-12B-it-qat-w4a16-ct --kv-cache-dtype fp8 --limit-mm-per-prompt '{"image": 0, "audio": 0}' --async-scheduling
+serve logs/vllm.log google/gemma-4-12B-it-qat-w4a16-ct --revision 1d2c2d7f2466070e69d6fb3fd5ce9a7d75f2f6ee --kv-cache-dtype fp8 --limit-mm-per-prompt '{"image": 0, "audio": 0}' --async-scheduling
 python tw_monitor_pilot.py --views stripped --per-category 100000 --n-baseline 100000 --out results/tw_monitor_gemma12b_full_stripped.jsonl
 stop
 echo "[$(date)] finished"
