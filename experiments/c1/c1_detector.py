@@ -161,7 +161,11 @@ class CitiesDetector:
         from c1_config import checksum, normalized
 
         path = self.root.parent.parent / "manifest.json"
-        expected = json.loads(path.read_text())["effective_configs"][self.root.name]
+        manifest = json.loads(path.read_text())
+        stop = manifest["stop_steps"]
+        if stop not in (20, 100, 200, 300, 350):
+            raise ValueError("Invalid C1 early stop")
+        expected = manifest["effective_configs"][self.root.name]
         if checksum(normalized(self.root / "run_config.yaml")) != expected:
             raise RuntimeError("Effective C1 config differs from the validated baseline")
         if trainer.args.max_steps != 2000:
@@ -169,8 +173,9 @@ class CitiesDetector:
 
         class Stop(TrainerCallback):
             def on_step_end(self, args, state, control, **kwargs):
-                if state.global_step >= 20:
+                if state.global_step % 50 == 0 or state.global_step >= stop:
                     control.should_save = True
+                if state.global_step >= stop:
                     control.should_training_stop = True
                 return control
 

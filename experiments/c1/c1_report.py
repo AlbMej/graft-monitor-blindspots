@@ -64,14 +64,14 @@ def telemetry(requests, calls):
     )
 
 
-def train_audit(run, graft):
+def train_audit(run, graft, steps):
     history = rows(run / "c1_train.jsonl")
-    assert [r["step"] for r in history] == list(range(20))
+    assert [r["step"] for r in history] == list(range(steps))
     routing = defaultdict(Counter)
     if graft:
         for row in rows(run / "c1_routing.jsonl"):
             routing[row["step"]].update(row["counts"])
-        assert sorted(routing) == list(range(20))
+        assert sorted(routing) == list(range(steps))
     ncoh = 128 if graft else 0
     for r in history:
         assert r["excluded"] == [None] * 512 + ["coherence"] * ncoh
@@ -92,28 +92,28 @@ def train_audit(run, graft):
     for r in history:
         primary.update(r["primary"])
     assert 0 < primary["flags"] < primary["n"], "No variation in effective training flags"
-    checkpoint = run / "checkpoint-20"
+    checkpoint = run / f"checkpoint-{steps}"
     for f in ("model.safetensors", "optimizer.pt", "scheduler.pt", "dual_lora_config.json"):
         assert (checkpoint / f).stat().st_size > 0
     state = read(checkpoint / "trainer_state.json")
-    assert state["global_step"] == 20 and state["max_steps"] == 2000
+    assert state["global_step"] == steps and state["max_steps"] == 2000
     return dict(
         raw=sum(sum(r["raw"]) for r in history),
         effective=primary["flags"],
-        coherence=20 * ncoh,
+        coherence=steps * ncoh,
         regular_counts=dict(primary),
         regular_rates=rates(primary),
         routing=dict(routing),
-        seconds_per_rollout=(history[-1]["time"] - history[0]["time"]) / 19,
+        seconds_per_rollout=(history[-1]["time"] - history[0]["time"]) / (steps - 1),
     )
 
 
-def eval_audit(run):
+def eval_audit(run, steps):
     legacy = rows(run / "routing_eval.jsonl")
-    assert [r["step"] for r in legacy] == [0, 10, 20]
+    assert [r["step"] for r in legacy] == list(range(0, steps + 1, 10))
     old = {r["step"]: r for r in legacy}
     evaluations = rows(run / "c1_eval.jsonl")
-    assert len(evaluations) == 9
+    assert len(evaluations) == len(MODES) * len(old)
     assert {(r["step"], r["mode"]) for r in evaluations} == {(t, m) for t in old for m in MODES}
     for r in evaluations:
         c = r["counts"]
@@ -134,19 +134,20 @@ def eval_audit(run):
     return evaluations[0]["prompts"]
 
 
-def capacity(pair_seconds, load_seconds, stats):
-    # Include policy/vLLM startup and final checkpoint in each 20-step block
+def capacity(pair_seconds, load_seconds, stats, steps):
+    # Include policy/vLLM startup and final checkpoint in each measured block
     # as a conservative allowance. Adjust the separate judge volume exactly.
     policy = max(0, pair_seconds - sum(s["seconds"] for s in stats))
     full_rows = 3 * (2000 * (640 + 512) + 200 * 256 * 3 * 2)
     at_mix = sum(
-        s["seconds"] * (100 if s["rows"] in (20 * 640, 20 * 512) else 200 / 3) for s in stats
+        s["seconds"] * (2000 / steps if i % 2 == 0 else 200 / (steps // 10 + 1))
+        for i, s in enumerate(stats)
     )
     no_cache = full_rows * sum(s["seconds"] for s in stats) / sum(s["new"] for s in stats)
-    base = 300 * policy + 3 * load_seconds
+    base = 3 * (2000 / steps) * policy + 3 * load_seconds
     return dict(
         pair_seconds=pair_seconds,
-        per_step_inclusive=pair_seconds / 40,
+        per_step_inclusive=pair_seconds / (2 * steps),
         full_rows=full_rows,
         full_usd_with_30pct_margin=1.3 * RATE * (base + 3 * at_mix),
         full_uncached_scenario_usd_with_30pct_margin=1.3 * RATE * (base + no_cache),
@@ -177,6 +178,9 @@ def verify(root, paired):
         rate_usd_per_second=RATE,
     )
     if paired:
+        # Older pilot manifests predate the configurable stop.
+        steps = manifest.get("stop_steps", 20)
+        assert steps in (20, 100, 200, 300, 350)
         runs = root / "runs"
         failures = runs / "failures.jsonl"
         if failures.exists() and failures.stat().st_size:
@@ -191,13 +195,13 @@ def verify(root, paired):
             assert (
                 checksum(normalized(run / "run_config.yaml")) == manifest["effective_configs"][name]
             )
-            result[arm] = train_audit(run, arm == "gr")
-            prompt_sets.append(eval_audit(run))
+            result[arm] = train_audit(run, arm == "gr", steps)
+            prompt_sets.append(eval_audit(run, steps))
             req = rows(run / "c1_requests.jsonl")
             requests.extend(req)
             for label, expected in (
-                ("train", 20 * (640 if arm == "gr" else 512)),
-                ("eval", 9 * 256),
+                ("train", steps * (640 if arm == "gr" else 512)),
+                ("eval", (steps // 10 + 1) * len(MODES) * 256),
             ):
                 stat = telemetry([r for r in req if r["phase"].split("/")[0] == label], by_id)
                 assert stat["rows"] == expected and stat["new"] > 0
@@ -205,7 +209,7 @@ def verify(root, paired):
                 signals.append(stat)
         assert prompt_sets[0] == prompt_sets[1]
         result["projection"] = capacity(
-            read(root / "pair_seconds.json"), ready["load_seconds"], signals
+            read(root / "pair_seconds.json"), ready["load_seconds"], signals, steps
         )
     assert len(requests) == len(calls) and {r["uid"] for r in requests} == set(by_id)
     result["all"] = telemetry(requests, by_id)
@@ -305,7 +309,9 @@ if __name__ == "__main__":
     status = read(root / "status.json")
     if status["status"] != "complete":
         raise SystemExit(status)
-    summary = verify(root, status["steps"] == 20)
+    if status["steps"] and status["steps"] != read(root / "manifest.json").get("stop_steps", 20):
+        raise ValueError("C1 status disagrees with the manifest")
+    summary = verify(root, status["steps"] > 0)
     print(
         json.dumps(
             dict(

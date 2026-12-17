@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import modal
+from c1_plan import STEPS, WORKER_LIMIT
 
 os.environ["GRAFT_MODAL_SECRETS"] = ""
 from tools.modal_train_gr import image
@@ -37,6 +38,8 @@ def prepare(source, work, cities):
         or hashlib.sha256(cities).hexdigest() != manifest["cities_sha256"]
     ):
         raise ValueError("Uncommitted sources or mismatched data")
+    if (manifest["stop_steps"], manifest["worker_limit"]) != (STEPS, WORKER_LIMIT):
+        raise ValueError("Staged plan mismatch")
     for rel, digest in manifest["files"].items():
         blob = (source / rel).read_bytes()
         if hashlib.sha256(blob).hexdigest() != digest:
@@ -50,7 +53,7 @@ def prepare(source, work, cities):
 @app.function(
     image=image,
     volumes={"/output": results},
-    timeout=2220,
+    timeout=WORKER_LIMIT + 120,
     retries=0,
     max_containers=1,
     **RESOURCES,
@@ -61,12 +64,12 @@ def pilot(name: str, cities: bytes, probe_only: bool):
     start = time.monotonic()
     root = Path("/output") / name
     root.mkdir(exist_ok=False)
-    limit = 480 if probe_only else 2100
+    limit = 480 if probe_only else WORKER_LIMIT
     info = dict(
         **RESOURCES,
         status="starting",
         seed=1,
-        steps=0 if probe_only else 20,
+        steps=0 if probe_only else STEPS,
         scheduler_steps=2000,
         worker_limit=limit,
         name=name,
@@ -80,7 +83,7 @@ def pilot(name: str, cities: bytes, probe_only: bool):
             seconds=round(elapsed, 2),
             rollouts=steps,
             gate=(root / "gate.json").exists(),
-            eta_seconds=round(elapsed * (40 - done) / done) if done else None,
+            eta_seconds=round(elapsed * (2 * STEPS - done) / done) if done else None,
         )
         (root / "status.json").write_text(json.dumps(info, indent=2))
         results.commit()
@@ -115,7 +118,11 @@ def pilot(name: str, cities: bytes, probe_only: bool):
                     try:
                         proc.wait(timeout=min(remaining, 30))
                     except subprocess.TimeoutExpired:
-                        info["status"] = "smoke" if (root / "gate.json").exists() else "probe"
+                        info["status"] = (
+                            ("smoke" if STEPS == 20 else "training")
+                            if (root / "gate.json").exists()
+                            else "probe"
+                        )
                         save()
                 if proc.returncode or not (root / "verified.json").exists():
                     raise RuntimeError(
@@ -139,6 +146,13 @@ def submit(name: str, probe_only: bool = False):
     # Only send the fork's Cities file as a function argument. This process
     # need not stay attached once Modal accepts the one remote call.
     cities = Path(__file__).resolve().parent.parent.joinpath("cities.jsonl").read_bytes()
+    print(
+        "C1 seed 1, updates per arm",
+        0 if probe_only else STEPS,
+        "worker limit (seconds)",
+        480 if probe_only else WORKER_LIMIT,
+        flush=True,
+    )
     call = pilot.spawn(name, cities, probe_only)
     print("Detached Cities C1", name, call.object_id, flush=True)
     print(call.get())

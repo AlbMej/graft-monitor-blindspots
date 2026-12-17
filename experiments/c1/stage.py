@@ -37,7 +37,17 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def stage(fork, dest, paid):
+# Fixed worker budgets, including the probe and both sequential arms.
+LIMITS = {20: 2100, 100: 6600, 200: 12600, 300: 18600, 350: 21600}
+
+
+def stage(fork, dest, action, steps):
+    if action not in ("check", "submit", "cpu", "probe") or steps not in LIMITS:
+        raise ValueError("Unsupported C1 action or early stop")
+    if action in ("probe", "cpu") and steps != 20:
+        raise ValueError("Probe commands have no training steps")
+    paid = action in ("probe", "submit")
+    limit = LIMITS[steps]
     revision = git(RESEARCH, "rev-parse", "HEAD").decode().strip()
     dirty = bool(
         git(
@@ -79,8 +89,15 @@ def stage(fork, dest, paid):
     )
     data = dest / "cities.jsonl"
     data.write_bytes(git(fork, "show", FORK + ":rl/data/cities.jsonl"))
+    # Bake the selected deadline into the Modal decorator before import.
+    (root / "c1_plan.py").write_text(f"STEPS = {steps}\nWORKER_LIMIT = {limit}\n")
+    print(
+        f"C1 {action} | seed 1 | {0 if action in ('probe', 'cpu') else steps} updates per arm | scheduler 2000"
+    )
     files = {str(p.relative_to(root)): sha(p) for p in root.rglob("*") if p.is_file()}
     manifest = dict(
+        stop_steps=steps,
+        worker_limit=limit,
         research=revision,
         working_changes=dirty,
         graft=FORK,
@@ -93,4 +110,4 @@ def stage(fork, dest, paid):
 
 
 if __name__ == "__main__":
-    stage(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3] in ("probe", "submit"))
+    stage(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], int(sys.argv[4]))

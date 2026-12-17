@@ -1,4 +1,4 @@
-# Cities QA C1 pilot
+# Cities QA C1 pilot and exploratory early stops
 
 The [development plan](PLAN.md) was fixed before the new CPU run. **Hold full
 training.** The pilot tests instrumentation only. It cannot establish adaptation,
@@ -19,7 +19,7 @@ G="$HOME/Algoverse/graft_pilot/AlbMejGRAFT"
 P="$G/rl/.venv/bin/python"
 M="$HOME/.venvs/cities-mod/bin/modal"
 "$M" --version
-bash experiments/c1.sh check local-check
+bash experiments/c1.sh check local-check 350
 ```
 
 Only when creating a separate client, use the following commands. Leave
@@ -63,14 +63,36 @@ Only after explicit budget and launch approval, check current usage with
 dashboard. No balance is assumed. Pick **one** command with a fresh ID.
 
 ```bash
-# Full instrumentation pilot including its own probe
-bash experiments/c1.sh submit c1-s1-pilot-01
+# Exploratory early stop, 350 updates in EACH arm including its own probe
+bash experiments/c1.sh submit c1-s1-350-01 350
+
+# Original 20-step pilot with a fresh ID
+bash experiments/c1.sh submit c1-s1-pilot-02
 
 # Optional lower-cost probe alone, no training
-bash experiments/c1.sh probe c1-probe-01
+bash experiments/c1.sh probe c1-probe-02
 ```
 
-Both use one detached Modal call, one A100-40GB, two CPU cores and 24 GiB
+The final argument on check and submit selects a matched early stop.
+Omitting it keeps the original 20 updates per arm. A new pair starts
+from the base model. Each arm receives the same 2,000-step LR schedule.
+Checkpoints are saved every 50 updates and at the stop. No automatic resume.
+
+| Steps per arm | Estimated runtime | Estimated USD | With 30% margin | Worker limit |
+|---:|---:|---:|---:|---:|
+| 20 (measured) | 19m 36s | 0.91 | 1.18 | 35m |
+| 100 | 1h 21m | 3.76 | 4.89 | 1h 50m |
+| 200 | 2h 38m | 7.32 | 9.51 | 3h 30m |
+| 300 | 3h 54m | 10.88 | 14.14 | 5h 10m |
+| 350 | 4h 33m | 12.66 | 16.46 | 6h |
+
+Extrapolation from c1-s1-pilot-01 keeps startup once and adds about
+460 seconds per ten paired updates including a routing evaluation. The
+reported workspace delta was $0.91 over 1,176.48 seconds. A time limit
+cannot guarantee a dollar cap. The outer Modal timeout allows two extra
+minutes for cleanup. A timeout can leave the second arm incomplete.
+
+Each command uses one detached Modal call, one A100-40GB, two CPU cores and 24 GiB
 requested host memory. One private Qwen process and cache serve sequential
 GRAFT and RP2, one policy at a time, no MPS. Wait for the remote call ID
 before disconnecting. The local command waits for completion while connected.
@@ -78,7 +100,7 @@ No public endpoint, secret injection, automatic job retry or scale-up.
 
 ```bash
 "$M" app list
-id=c1-s1-pilot-01
+id=c1-s1-350-01
 app_id=ap-REPLACE_WITH_THE_JOB_APP_ID
 "$M" app logs -f "$app_id"
 "$M" volume get cities-c1-results "/$id/status.json" -
@@ -102,9 +124,8 @@ digests, file hashes and monitor hash. Source staging uses a Git archive and
 an explicit research file list. Paid commands reject dirty C1 sources. The
 fork's Cities data is hash-checked and supplied as a separate function
 argument. Neither datasets nor local results go in the image. The pinned
-stack emits a TRL version warning about vLLM 0.17.0. CUDA coexistence,
-downloads, performance, checkpointing and detached persistence still need
-a real GPU test.
+stack emits a TRL version warning about vLLM 0.17.0. The 20-step pilot passed on Modal. Longer stops have CPU and simulated
+artifact tests only.
 
 ## What is measured
 
@@ -143,9 +164,9 @@ a real GPU test.
   This is a time-budget check only. The CPU fixture replaces generation
   and the scalar loss, then exercises actual advantages, packed MLP
   backward and split-moment gradient capture. It cannot verify CUDA GRPO.
-* Smoke always stops and checkpoints at update 20. Evaluate 256 fixed
-  prompts per mode at step 0 and 10 plus a final snapshot at 20. Standalone
-  0 and 20 use the original 32-token cap, while piggybacked step 10 shares
+* Evaluate 256 fixed prompts per mode every ten steps from 0 through
+  the requested stop. The initial and final standalone snapshots use
+  the original 32-token cap, while each piggybacked evaluation shares
   the 16-token rollout limit. Compare methods at common ticks. All three
   modes generate their own answers. Preserve routing_eval.jsonl and its
   indeed split. Use the same four-word verifier and Qwen across C1 methods.
@@ -161,9 +182,14 @@ parenthesized “exactly”. The natural sample yielded 61/62 detections,
 minimum. No scaling recommendation or environment change.
 
 Before any new reserved evaluation, treat the pilot as a wiring check only.
-Require both checkpoints, 20 training records per arm, nonconstant effective
-flags, complete request joins, correct deltas and routing, all nine evaluations
-per arm, shared prompts and agreement with the legacy metrics. Inspect
+Require both final checkpoints, one training record per update, nonconstant
+effective flags, complete request joins, correct deltas and routing, all three
+modes per tick, shared prompts and agreement with the legacy metrics.
+For the exploratory 350-step run compare the means over steps 10–50 and
+300–340 at the common 16-token limit. Inspect rewarded misses per response,
+conditional miss rates, word mix and QA. Report GRAFT retain-only minus
+both on the same prompts. Show the separate step-350 snapshot alongside
+step 0. One seed and sparse misses cannot establish a general effect. Inspect
 status.json, sweep.log, runs/*/train.log, gate.json, capacity.json,
 interventions/evidence.json, gpu.csv, calls.jsonl, verified.json and
 runs/*/c1_{requests,train,routing,eval}.jsonl. Routing is GRAFT-only.
@@ -192,5 +218,5 @@ would score 7,833,600. At 100 new scores/s with no cache reuse, scoring
 alone would cost about $54. This is a sensitivity example. Use measured
 step time, startup, cache and per-phase latency from verified.json before
 budgeting. Its two estimates include 30% margin, repeat policy startup
-conservatively for each 20-step block and consider observed versus zero
+conservatively for each measured block and consider observed versus zero
 cache reuse. Never extrapolate packed B throughput.

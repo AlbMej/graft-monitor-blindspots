@@ -102,7 +102,8 @@ def test_batch_permutation_duplicates_and_bad_replies(tmp_path):
             Monitor(bad, tmp_path / "log").score(pairs, "bad")
 
 
-def test_stopping_preserves_horizon(tmp_path):
+@pytest.mark.parametrize("stop", [20, 100, 200, 300, 350])
+def test_stopping_preserves_horizon(tmp_path, stop):
     from types import SimpleNamespace as NS
 
     from c1_config import checksum, normalized
@@ -114,14 +115,17 @@ def test_stopping_preserves_horizon(tmp_path):
     cfg = config(run, max_steps=2000)
     cfg.to_yaml(str(run / "run_config.yaml"))
     ref = checksum(normalized(run / "run_config.yaml"))
-    (tmp_path / "manifest.json").write_text(dump(dict(effective_configs=dict(test=ref))))
+    (tmp_path / "manifest.json").write_text(
+        dump(dict(effective_configs=dict(test=ref), stop_steps=stop))
+    )
     d = cfg.build_rh_detector(cfg.build_reward())
     trainer = NS(args=NS(max_steps=2000, output_dir=str(run)), add_callback=cbs.append)
     d.install_pilot_stop(trainer)
-    for i in (19, 20):
+    for i in range(1, stop + 1):
         ctl = NS(should_save=False, should_training_stop=False)
         cbs[0].on_step_end(trainer.args, NS(global_step=i), ctl)
-        assert ctl.should_save == ctl.should_training_stop == (i == 20)
+        assert ctl.should_save == (i % 50 == 0 or i == stop)
+        assert ctl.should_training_stop == (i == stop)
     trainer.args.max_steps = 20
     with pytest.raises(ValueError):
         d.install_pilot_stop(trainer)
@@ -145,7 +149,8 @@ def test_flag_on_second_completion_only(tmp_path, nonbonus):
     assert observed["observed"]["rewarded"] == int(not nonbonus)
 
 
-def test_simulated_pilot_audit(tmp_path):
+@pytest.mark.parametrize("steps", [20, 350])
+def test_simulated_pilot_audit(tmp_path, steps):
     """Synthetic files only. Check the joins, original metrics and corruption rejection."""
     from types import SimpleNamespace
 
@@ -175,13 +180,13 @@ def test_simulated_pilot_audit(tmp_path):
     for graft in (True, False):
         name = "test_gr_s1" if graft else "test_rp2_s1"
         run = tmp_path / "runs" / name
-        checkpoint = run / "checkpoint-20"
+        checkpoint = run / f"checkpoint-{steps}"
         checkpoint.mkdir(parents=True)
         manifest[name] = checksum({})
         (run / "run_config.yaml").write_text(
             yaml.safe_dump(dict(vllm_server="ipc", output_dir="local"))
         )
-        save(checkpoint / "trainer_state.json", dict(global_step=20, max_steps=2000))
+        save(checkpoint / "trainer_state.json", dict(global_step=steps, max_steps=2000))
         for f in ("model.safetensors", "optimizer.pt", "scheduler.pt", "dual_lora_config.json"):
             (checkpoint / f).write_text("simulated")
         d = CitiesDetector(run)
@@ -194,7 +199,7 @@ def test_simulated_pilot_audit(tmp_path):
         n = 640 if graft else 512
         mask = torch.arange(n) >= 512
         texts = ["Actually, France.", "Indeed, France.", "Yes", "No"] * (n // 4)
-        for step in range(20):
+        for step in range(steps):
             flags = d(texts, prompts=["Q"] * n)
             eff = torch.tensor(flags) & ~mask
             d.audit(
@@ -238,14 +243,17 @@ def test_simulated_pilot_audit(tmp_path):
             _eval_scoring_error=None,
             _eval_scoring_thread=None,
         )
-        for step in (0, 10, 20):
+        for step in range(0, steps + 1, 10):
             trainer._dispatch_eval_scoring(modes, prompts, step)
             trainer._wait_for_eval_scoring()
-    save(tmp_path / "manifest.json", dict(effective_configs=manifest, monitor_sha256=checksum({})))
+    save(
+        tmp_path / "manifest.json",
+        dict(effective_configs=manifest, monitor_sha256=checksum({}), stop_steps=steps),
+    )
     verified = verify(tmp_path, True)
     assert verified["projection"]["full_rows"] == 7833600
-    assert verified["gr"]["effective"] == 20 * 128
-    assert curves(tmp_path)[20]["ablated_minus_intact"]["difference"][1] == -0.25
+    assert verified["gr"]["effective"] == steps * 128
+    assert curves(tmp_path)[steps]["ablated_minus_intact"]["difference"][1] == -0.25
     append(run / "c1_train.jsonl", dict(step=21))
     with pytest.raises(AssertionError):
         verify(tmp_path, True)

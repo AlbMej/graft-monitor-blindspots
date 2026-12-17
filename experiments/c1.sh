@@ -4,14 +4,18 @@ here=$(cd "$(dirname "$0")" && pwd)
 fork=${GRAFT_DIR:-"$HOME/Algoverse/graft_pilot/AlbMejGRAFT"}
 client=${CITIES_MODAL:-"$HOME/.venvs/cities-mod/bin"}
 py="$fork/rl/.venv/bin/python"
-if [[ $# != 2 || ! $1 =~ ^(check|cpu|probe|submit)$ || ! $2 =~ ^[a-z0-9][a-z0-9_-]{0,55}$ ]]; then
-    echo 'Usage: bash experiments/c1.sh check|cpu|probe|submit fresh-id' >&2
+if [[ $# -lt 2 || $# -gt 3 || ! $1 =~ ^(check|cpu|probe|submit)$ || ! $2 =~ ^[a-z0-9][a-z0-9_-]{0,55}$ ]]; then
+    echo 'Usage: bash experiments/c1.sh check|submit fresh-id [20|100|200|300|350] or cpu|probe fresh-id' >&2
+    exit 2
+fi
+if [[ $# == 3 && ( ! $1 =~ ^(check|submit)$ || ! $3 =~ ^(20|100|200|300|350)$ ) ]]; then
+    echo 'Only check and submit accept a step count of 20, 100, 200, 300 or 350 per arm.' >&2
     exit 2
 fi
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 export PYTHONDONTWRITEBYTECODE=1
-"$py" "$here/c1/stage.py" "$fork" "$stage" "$1"
+"$py" "$here/c1/stage.py" "$fork" "$stage" "$1" "${3:-20}"
 cd "$stage/rl"
 export PYTHONPATH="$PWD" MPLCONFIGDIR="$stage/mpl"
 export HF_HUB_OFFLINE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 OMP_NUM_THREADS=2 CUDA_VISIBLE_DEVICES=""
