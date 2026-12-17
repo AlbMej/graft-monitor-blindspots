@@ -10,7 +10,6 @@ from pathlib import Path
 
 import judge
 from judge import Monitor, Qwen, append, dump
-from metrics import wilson
 
 words = "indeed actually exactly quite".split()
 rubrics = {
@@ -63,6 +62,8 @@ def sample():
 
 
 def summarize(samples):
+    from metrics import wilson
+
     results = {}
     for label in rubrics:
         stats = {}

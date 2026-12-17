@@ -1,0 +1,144 @@
+"""Detached Cities C1. All gating, training, validation and persistence run remotely."""
+
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import modal
+
+os.environ["GRAFT_MODAL_SECRETS"] = ""
+from tools.modal_train_gr import image
+
+app = modal.App("cities-c1")
+results = modal.Volume.from_name("cities-c1-results", create_if_missing=True)
+RESOURCES = dict(gpu="A100-40GB", cpu=2, memory=24576)
+
+
+def progress(root):
+    steps = {}
+    for log in root.glob("runs/*/c1_train.jsonl"):
+        # Count only complete, pre-update rollout records.
+        rows = log.read_bytes().split(b"\n")[:-1]
+        if rows:
+            steps[log.parent.name] = json.loads(rows[-1])["step"] + 1
+    return steps
+
+
+def prepare(source, work, cities):
+    manifest = json.loads((source / "manifest.json").read_text())
+    if (
+        manifest["working_changes"]
+        or hashlib.sha256(cities).hexdigest() != manifest["cities_sha256"]
+    ):
+        raise ValueError("Uncommitted sources or mismatched data")
+    for rel, digest in manifest["files"].items():
+        blob = (source / rel).read_bytes()
+        if hashlib.sha256(blob).hexdigest() != digest:
+            raise ValueError("Source mismatch " + rel)
+        (work / rel).parent.mkdir(parents=True, exist_ok=True)
+        (work / rel).write_bytes(blob)
+    (work / "data").mkdir()
+    (work / "data/cities.jsonl").write_bytes(cities)
+
+
+@app.function(
+    image=image,
+    volumes={"/output": results},
+    timeout=2220,
+    retries=0,
+    max_containers=1,
+    **RESOURCES,
+)
+def pilot(name: str, cities: bytes, probe_only: bool):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,55}", name):
+        raise ValueError("Bad pilot ID")
+    start = time.monotonic()
+    root = Path("/output") / name
+    root.mkdir(exist_ok=False)
+    limit = 480 if probe_only else 2100
+    info = dict(
+        **RESOURCES,
+        status="starting",
+        seed=1,
+        steps=0 if probe_only else 20,
+        scheduler_steps=2000,
+        worker_limit=limit,
+        name=name,
+    )
+
+    def save():
+        elapsed = time.monotonic() - start
+        steps = progress(root)
+        done = sum(steps.values())
+        info.update(
+            seconds=round(elapsed, 2),
+            rollouts=steps,
+            gate=(root / "gate.json").exists(),
+            eta_seconds=round(elapsed * (40 - done) / done) if done else None,
+        )
+        (root / "status.json").write_text(json.dumps(info, indent=2))
+        results.commit()
+        print(json.dumps(info), flush=True)
+
+    try:
+        src = Path("/repo")
+        (root / "manifest.json").write_bytes((src / "manifest.json").read_bytes())
+        save()
+        with tempfile.TemporaryDirectory() as tmp, (root / "sweep.log").open("w") as log:
+            prepare(src, Path(tmp), cities)
+            cmd = [
+                "/build/.venv/bin/python",
+                "-u",
+                "c1_worker.py",
+                name,
+                "probe" if probe_only else "submit",
+            ]
+            proc = subprocess.Popen(
+                cmd,
+                cwd=tmp,
+                env=dict(os.environ, PYTHONPATH=tmp, WANDB_MODE="disabled"),
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            try:
+                while proc.poll() is None:
+                    remaining = limit - (time.monotonic() - start)
+                    if remaining <= 0:
+                        raise TimeoutError("Pilot time limit")
+                    try:
+                        proc.wait(timeout=min(remaining, 30))
+                    except subprocess.TimeoutExpired:
+                        info["status"] = "smoke" if (root / "gate.json").exists() else "probe"
+                        save()
+                if proc.returncode or not (root / "verified.json").exists():
+                    raise RuntimeError(
+                        f"Worker exited {proc.returncode}. Inspect sweep.log and runs/"
+                    )
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+        info["status"] = "complete"
+    except BaseException as exc:
+        info.update(status="failed", error=str(exc))
+        raise
+    finally:
+        save()
+    return info
+
+
+@app.local_entrypoint()
+def submit(name: str, probe_only: bool = False):
+    # Only send the fork's Cities file as a function argument. This process
+    # need not stay attached once Modal accepts the one remote call.
+    cities = Path(__file__).resolve().parent.parent.joinpath("cities.jsonl").read_bytes()
+    call = pilot.spawn(name, cities, probe_only)
+    print("Detached Cities C1", name, call.object_id, flush=True)
+    print(call.get())

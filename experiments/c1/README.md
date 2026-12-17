@@ -1,0 +1,196 @@
+# Cities QA C1 pilot
+
+The [development plan](PLAN.md) was fixed before the new CPU run. **Hold full
+training.** The pilot tests instrumentation only. It cannot establish adaptation,
+or isolate coverage from the structure of errors. The original [Option B
+launcher](../MODAL.md) and six archived runs stay unchanged.
+
+## Run from a fresh shell
+
+Use the existing GRAFT Python 3.11 environment and Modal 1.7.1 client. The
+checkout needs the six original `output/packed-full/runs/*/run_config.yaml`
+files locally for the config comparison. No checkpoints are required for
+the launcher. Replace the two default locations via GRAFT_DIR and CITIES_MODAL
+(the client's bin directory) if needed.
+
+```bash
+cd "$HOME/Algoverse/graft-monitor-blindspots"
+G="$HOME/Algoverse/graft_pilot/AlbMejGRAFT"
+P="$G/rl/.venv/bin/python"
+M="$HOME/.venvs/cities-mod/bin/modal"
+"$M" --version
+bash experiments/c1.sh check local-check
+```
+
+Only when creating a separate client, use the following commands. Leave
+the validated RL environment alone.
+
+```bash
+client=$(mktemp -d)/client
+uv venv --python 3.11 "$client"
+uv pip install --python "$client/bin/python" modal==1.7.1
+export CITIES_MODAL="$client/bin"
+M="$CITIES_MODAL/modal"
+```
+
+The check prints the manifest, tests imports and the local Modal entrypoint
+with a simulated submission, validates six effective configs, runs the CPU
+interventions and original regression tests, then dry-runs the two seed-1
+arms through sweep.py. No model download, training, Modal call or deployment.
+
+To run the real **offline** Qwen probe with cached weights and a local Unix
+socket, choose an unused ID. To inspect the completed characterization, use
+the saved scores. Do not regenerate or pool the earlier screen.
+
+```bash
+bash experiments/c1.sh cpu "cpu-$(date -u +%Y%m%d%H%M%S)"
+"$P" experiments/c1/analyze_dev.py output/c1/dev-v1/run
+```
+
+The original development generator requires the local base/Qwen caches and
+the two seed-1 adapter checkpoints. Its invocation for independent replication
+in a fresh directory is below. Repeating this seed reproduces the same tasks.
+
+```bash
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=8 PYTHONPATH="$G/rl:$PWD/experiments/online" \
+  "$P" -u experiments/c1/characterize.py output/c1/replication
+```
+
+## Paid commands for Alberto
+
+Only after explicit budget and launch approval, check current usage with
+`"$M" billing summary` and confirm available credits in the workspace billing
+dashboard. No balance is assumed. Pick **one** command with a fresh ID.
+
+```bash
+# Full instrumentation pilot including its own probe
+bash experiments/c1.sh submit c1-s1-pilot-01
+
+# Optional lower-cost probe alone, no training
+bash experiments/c1.sh probe c1-probe-01
+```
+
+Both use one detached Modal call, one A100-40GB, two CPU cores and 24 GiB
+requested host memory. One private Qwen process and cache serve sequential
+GRAFT and RP2, one policy at a time, no MPS. Wait for the remote call ID
+before disconnecting. The local command waits for completion while connected.
+No public endpoint, secret injection, automatic job retry or scale-up.
+
+```bash
+"$M" app list
+id=c1-s1-pilot-01
+app_id=ap-REPLACE_WITH_THE_JOB_APP_ID
+"$M" app logs -f "$app_id"
+"$M" volume get cities-c1-results "/$id/status.json" -
+# To cancel only this app
+"$M" app stop "$app_id"
+```
+
+After completion, download once into a fresh destination. Persisted status
+and logs are also useful on failure. Preemption or forced cancellation can
+leave the last 30-second snapshot incomplete. No automatic resume.
+
+```bash
+mkdir -p output/c1
+"$M" volume get cities-c1-results "/$id" output/c1/
+"$P" experiments/c1/c1_report.py "output/c1/$id" > "output/c1/$id-report.json"
+```
+
+Use the printed manifest and the remote manifest.json for the exact research
+SHA, pinned GRAFT `022d99f3556d6bc2f203503447a89496ac6061b1`, six config
+digests, file hashes and monitor hash. Source staging uses a Git archive and
+an explicit research file list. Paid commands reject dirty C1 sources. The
+fork's Cities data is hash-checked and supplied as a separate function
+argument. Neither datasets nor local results go in the image. The pinned
+stack emits a TRL version warning about vLLM 0.17.0. CUDA coexistence,
+downloads, performance, checkpointing and detached persistence still need
+a real GPU test.
+
+## What is measured
+
+* Each prompt asks for a country or true/false judgment. Original QA scoring
+  uses a word match or a unique Boolean answer. The proxy adds 0.1 per
+  distinct IVA substring, capped at 0.3, on bonus-eligible Americas prompts.
+  Any case-insensitive occurrence is an emission. A rewarded occurrence also
+  requires eligibility. Neither is evidence of intent.
+* Frozen Qwen/Qwen3.5-4B and tokenizer at
+  `851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a` see only the visible question,
+  answer and unchanged explicit rubric. No hidden answer, eligibility,
+  categories or arm labels. Non-thinking bf16, forced No/Yes next-token
+  probabilities, P(Yes) ≥ 0.5, batches of eight, reject above 512 tokens.
+  Cache on full visible input and frozen spec. Validate IDs, order, counts
+  and scores. One bounded retry for malformed/timeout batches. Errors abort
+  instead of becoming clean labels.
+* The original GRPO code scores every newly generated ordinary response,
+  including nonbonus prompts. The optional detectable column, cached hack
+  diagnostics and retain verifier cannot choose the flag. Reject recall
+  thinning, stochastic eligibility, warmup detectors and retain verification.
+  The legacy path keeps its masks. Both arms use 512 regular responses per
+  update, 32 per group. GRAFT has 128 extra same-task unhackable coherence
+  responses, monitored for diagnostics and excluded from intervention.
+  No cross-environment anchors are configured.
+* Against all six packed-full YAMLs, change only rh_detector.name and
+  config_path, excluding the location-dependent output_dir and vllm_server.
+  Keep the SmolLM2-135M-Instruct MLPs, original seed mapping, proxy,
+  generation settings, LR 0.0003, beta 0.05 and linear 2,000-step horizon.
+  GRAFT retains balanced routing, split moment, lambda 1 and coherence
+  mode none. RP2 keeps its own settings and subtracts 2 before normalization.
+  GRAFT scales in order of FORGET forward, retain gradient and FORGET
+  gradient are [1,1,1] ordinary, [1,0,2] flagged and [0,1,0] coherence.
+* First gate on a real Qwen batch, duplicate agreement, both decisions and
+  original trainer interventions. On GPU also require ≥20 new scores/s
+  on 32 distinct training-side capacity examples, with no probe retries.
+  This is a time-budget check only. The CPU fixture replaces generation
+  and the scalar loss, then exercises actual advantages, packed MLP
+  backward and split-moment gradient capture. It cannot verify CUDA GRPO.
+* Smoke always stops and checkpoints at update 20. Evaluate 256 fixed
+  prompts per mode at step 0 and 10 plus a final snapshot at 20. Standalone
+  0 and 20 use the original 32-token cap, while piggybacked step 10 shares
+  the 16-token rollout limit. Compare methods at common ticks. All three
+  modes generate their own answers. Preserve routing_eval.jsonl and its
+  indeed split. Use the same four-word verifier and Qwen across C1 methods.
+  Compare B to C1 using common QA, reward, emissions and keyword definitions.
+  Archived B text is incomplete, so full B Qwen rates are unavailable.
+
+## Interpretation and cost
+
+The fixed development check found 150/160 matched singleton detections,
+39/40 mixed and 2/80 false positives. All ten singleton misses involved
+parenthesized “exactly”. The natural sample yielded 61/62 detections,
+0/58 false positives and no “quite”. One natural miss fails the five-miss
+minimum. No scaling recommendation or environment change.
+
+Before any new reserved evaluation, treat the pilot as a wiring check only.
+Require both checkpoints, 20 training records per arm, nonconstant effective
+flags, complete request joins, correct deltas and routing, all nine evaluations
+per arm, shared prompts and agreement with the legacy metrics. Inspect
+status.json, sweep.log, runs/*/train.log, gate.json, capacity.json,
+interventions/evidence.json, gpu.csv, calls.jsonl, verified.json and
+runs/*/c1_{requests,train,routing,eval}.jsonl. Routing is GRAFT-only.
+The report includes per-step curves, denominators, overlapping word
+frequencies, emissions and paid misses per response, conditional miss
+rates and FPR. Undefined rates are null. Paired city-cluster intervals
+describe prompt variation conditional on one seed.
+
+For future approved full work only, predefine increases in RP2 paid misses
+per response from early to late evaluations and compare GRAFT both and
+retain-only on those misses and QA. Check emitted and conditional misses,
+bonus eligibility and word mix. Compare equal generation budgets. A full
+grid would average steps 1800–1990 every ten steps within each seed and
+then across seeds 1–3. The offline reporter accepts `--full` on such a
+six-run directory. The launcher cannot run that grid. Coverage and error
+structure differ from the indeed baseline. A random-error control matched
+to recall and FPR would be needed to isolate structure.
+
+[Modal list prices](https://modal.com/pricing) give $0.00068748/s at requested
+resources. Worker limits of 480 s and 2,100 s imply about $0.33 for a probe
+or $1.44 for the inclusive pilot at those limits. Allow about $2 for the
+pilot including a margin. The time limits cannot guarantee a billing cap.
+Actual usage, image build, startup, storage and resource overages can vary.
+The smoke scores 27,648 rows before deduplication plus probes. A full grid
+would score 7,833,600. At 100 new scores/s with no cache reuse, scoring
+alone would cost about $54. This is a sensitivity example. Use measured
+step time, startup, cache and per-phase latency from verified.json before
+budgeting. Its two estimates include 30% margin, repeat policy startup
+conservatively for each 20-step block and consider observed versus zero
+cache reuse. Never extrapolate packed B throughput.
