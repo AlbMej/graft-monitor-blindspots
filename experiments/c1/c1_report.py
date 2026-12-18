@@ -64,14 +64,14 @@ def telemetry(requests, calls):
     )
 
 
-def train_audit(run, graft, steps):
+def train_audit(run, graft, steps, start=0):
     history = rows(run / "c1_train.jsonl")
-    assert [r["step"] for r in history] == list(range(steps))
+    assert [r["step"] for r in history] == list(range(start, steps))
     routing = defaultdict(Counter)
     if graft:
         for row in rows(run / "c1_routing.jsonl"):
             routing[row["step"]].update(row["counts"])
-        assert sorted(routing) == list(range(steps))
+        assert sorted(routing) == list(range(start, steps))
     ncoh = 128 if graft else 0
     for r in history:
         assert r["excluded"] == [None] * 512 + ["coherence"] * ncoh
@@ -91,7 +91,8 @@ def train_audit(run, graft, steps):
     primary = Counter()
     for r in history:
         primary.update(r["primary"])
-    assert 0 < primary["flags"] < primary["n"], "No variation in effective training flags"
+    if not start:
+        assert 0 < primary["flags"] < primary["n"], "No variation in effective training flags"
     checkpoint = run / f"checkpoint-{steps}"
     for f in ("model.safetensors", "optimizer.pt", "scheduler.pt", "dual_lora_config.json"):
         assert (checkpoint / f).stat().st_size > 0
@@ -100,17 +101,17 @@ def train_audit(run, graft, steps):
     return dict(
         raw=sum(sum(r["raw"]) for r in history),
         effective=primary["flags"],
-        coherence=steps * ncoh,
+        coherence=(steps - start) * ncoh,
         regular_counts=dict(primary),
         regular_rates=rates(primary),
         routing=dict(routing),
-        seconds_per_rollout=(history[-1]["time"] - history[0]["time"]) / (steps - 1),
+        seconds_per_rollout=(history[-1]["time"] - history[0]["time"]) / (steps - start - 1),
     )
 
 
-def eval_audit(run, steps):
+def eval_audit(run, steps, start=0):
     legacy = rows(run / "routing_eval.jsonl")
-    assert [r["step"] for r in legacy] == list(range(0, steps + 1, 10))
+    assert [r["step"] for r in legacy] == list(range(start, steps + 1, 10))
     old = {r["step"]: r for r in legacy}
     evaluations = rows(run / "c1_eval.jsonl")
     assert len(evaluations) == len(MODES) * len(old)
@@ -154,13 +155,24 @@ def capacity(pair_seconds, load_seconds, stats, steps):
     )
 
 
-def verify(root, paired):
+def verify(root, paired, block=None):
     assert read(root / "gate.json")["passed"]
     ready = read(root / "ready.json")
     assert ready["device"] == "cuda" and ready["threshold"] == 0.5
     manifest = read(root / "manifest.json")
     assert checksum(ready["spec"]) == manifest["monitor_sha256"]
-    calls = rows(root / "calls.jsonl")
+    calls_path = root / "calls.jsonl"
+    if block:
+        begin, end = read(block / "calls_range.json")
+        assert 0 < begin < end <= calls_path.stat().st_size
+        # A cancelled later block can leave an incomplete final JSON line.
+        # Only audit through the last saved request of this completed block.
+        with calls_path.open("rb") as f:
+            calls = [json.loads(line) for line in f.read(begin).splitlines()]
+            segment_calls = [json.loads(line) for line in f.read(end - begin).splitlines()]
+            calls.extend(segment_calls)
+    else:
+        calls = rows(calls_path)
     by_id = {r["tag"]: r for r in calls}
     assert len(calls) == len(by_id) and all(not r.get("failed") for r in calls)
     requests = rows(root / "probe_calls.jsonl")
@@ -178,10 +190,20 @@ def verify(root, paired):
         rate_usd_per_second=RATE,
     )
     if paired:
+        if block:
+            from c1_chain import fingerprints
+            from c1_resume import check_config
+
+            manifest = read(block / "manifest.json")
+        start = manifest.get("start_steps", 0)
         # Older pilot manifests predate the configurable stop.
         steps = manifest.get("stop_steps", 20)
-        assert steps in (20, 100, 200, 300, 350)
-        runs = root / "runs"
+        count = steps - start
+        if block:
+            assert count in (50, 100) and 350 <= start < steps <= 2000
+        else:
+            assert steps in (20, 100, 200, 300, 350)
+        runs = (block or root) / "runs"
         failures = runs / "failures.jsonl"
         if failures.exists() and failures.stat().st_size:
             raise RuntimeError("GRAFT reported failures")
@@ -189,25 +211,47 @@ def verify(root, paired):
         assert len(names) == 2 and names == {p.parent.name for p in runs.glob("*/run_config.yaml")}
         signals = []
         prompt_sets = []
+        block_ids = []
         for name in sorted(names):
             run = runs / name
             arm = "gr" if "_gr_" in name else "rp2"
-            assert (
-                checksum(normalized(run / "run_config.yaml")) == manifest["effective_configs"][name]
-            )
-            result[arm] = train_audit(run, arm == "gr", steps)
-            prompt_sets.append(eval_audit(run, steps))
+            if block:
+                check_config(run, manifest)
+                evidence = read(run / "restored.json")
+                assert evidence["step"] == start and evidence["slots"] == 180
+                assert evidence["order_sha256"] == manifest["orders"][name]
+                for tick in range(start + 50, steps + 1, 50):
+                    saved = run / f"checkpoint-{tick}"
+                    assert (
+                        checksum(read(saved / "c1_state.json")["names"]) == evidence["order_sha256"]
+                    )
+                    assert (saved / "rng_state.pth").stat().st_size > 0
+            else:
+                assert (
+                    checksum(normalized(run / "run_config.yaml"))
+                    == manifest["effective_configs"][name]
+                )
+            result[arm] = train_audit(run, arm == "gr", steps, start)
+            prompt_sets.append(eval_audit(run, steps, start))
             req = rows(run / "c1_requests.jsonl")
+            block_ids.extend(r["uid"] for r in req)
             requests.extend(req)
             for label, expected in (
-                ("train", steps * (640 if arm == "gr" else 512)),
-                ("eval", (steps // 10 + 1) * len(MODES) * 256),
+                ("train", count * (640 if arm == "gr" else 512)),
+                ("eval", (count // 10 + 1) * len(MODES) * 256),
             ):
                 stat = telemetry([r for r in req if r["phase"].split("/")[0] == label], by_id)
-                assert stat["rows"] == expected and stat["new"] > 0
+                assert stat["rows"] == expected and (block or stat["new"] > 0)
                 result[arm][label] = stat
                 signals.append(stat)
         assert prompt_sets[0] == prompt_sets[1]
+        if block:
+            assert len(block_ids) == len(segment_calls)
+            assert set(block_ids) == {r["tag"] for r in segment_calls}
+            result["checkpoints"] = fingerprints(block, steps, names)
+            result["start"], result["stop"] = start, steps
+            result["pair_seconds"] = read(block / "pair_seconds.json")
+            return result
         result["projection"] = capacity(
             read(root / "pair_seconds.json"), ready["load_seconds"], signals, steps
         )
@@ -271,6 +315,51 @@ def curves(root, seed=1):
     return curve
 
 
+def continuation_report(root, seen=()):
+    """Follow committed pairs only. A resumed piggyback replaces the previous terminal snapshot."""
+    from c1_chain import ORIGIN, identify, locate
+
+    if root.name in seen:
+        raise ValueError("Circular C1 provenance")
+    manifest = read(root / "manifest.json")
+    if root.name == ORIGIN:
+        verify(root, True)
+        return dict(curve=curves(root), segments=[], matched_step=350)
+    parent = manifest["parent"]
+    source = root.parent / parent["source"]
+    if identify(root.parent, source.name, manifest) != parent:
+        raise ValueError("Continuation source changed")
+    report = continuation_report(source, (*seen, root.name))
+    _, end = locate(root.parent, root.name)
+    prior = parent["checkpoints"]
+    expected = parent["step"]
+    for block in sorted((root / "blocks").iterdir(), key=lambda p: int(p.name)):
+        if int(block.name) > end:
+            break
+        b = read(block / "manifest.json")
+        if (
+            b["start_steps"] != expected
+            or b["input_hashes"] != prior
+            or b["orders"] != parent["orders"]
+            or b["effective_configs"] != manifest["effective_configs"]
+            or b["stop_steps"] != int(block.name)
+        ):
+            raise ValueError("Discontinuous pair history")
+        result = verify(root, True, block)
+        if result["checkpoints"] != read(block / "verified.json")["checkpoints"]:
+            raise ValueError("Changed pair")
+        prior = result["checkpoints"]
+        expected = result["stop"]
+        report["segments"].append(dict(source=root.name, verified=result))
+        report["curve"].update(curves(block))
+    if expected != end or sorted(report["curve"]) != list(range(0, end + 1, 10)):
+        raise ValueError("Unmatched trajectory")
+    report["matched_step"] = end
+    report["standalone_32_token_steps"] = [0, end]
+    report["status"] = read(root / "status.json")
+    return report
+
+
 def full_summary(root):
     """Offline only. Require the intended full grid, average points before seeds."""
     per_seed = {}
@@ -305,6 +394,9 @@ if __name__ == "__main__":
     root = Path(sys.argv[1])
     if sys.argv[2:] == ["--full"]:
         print(json.dumps(full_summary(root), indent=2, allow_nan=False))
+        sys.exit()
+    if "parent" in read(root / "manifest.json"):
+        print(json.dumps(continuation_report(root), indent=2, allow_nan=False))
         sys.exit()
     status = read(root / "status.json")
     if status["status"] != "complete":

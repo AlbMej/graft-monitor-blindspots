@@ -149,7 +149,7 @@ def test_flag_on_second_completion_only(tmp_path, nonbonus):
     assert observed["observed"]["rewarded"] == int(not nonbonus)
 
 
-@pytest.mark.parametrize("steps", [20, 350])
+@pytest.mark.parametrize("steps", [20, 350, 400])
 def test_simulated_pilot_audit(tmp_path, steps):
     """Synthetic files only. Check the joins, original metrics and corruption rejection."""
     from types import SimpleNamespace
@@ -176,22 +176,33 @@ def test_simulated_pilot_audit(tmp_path, steps):
         append(tmp_path / "calls.jsonl", dict(tag=uid, count=n, failures=0, cache_hits=0, new=n))
 
     log(tmp_path / "probe_calls.jsonl", "probe", 8)
+    offset = (tmp_path / "calls.jsonl").stat().st_size
+    start = 350 if steps == 400 else 0
+    block = tmp_path / "blocks/400" if start else tmp_path
+    resume = {}
     manifest = {}
     for graft in (True, False):
         name = "test_gr_s1" if graft else "test_rp2_s1"
-        run = tmp_path / "runs" / name
+        run = block / "runs" / name
         checkpoint = run / f"checkpoint-{steps}"
         checkpoint.mkdir(parents=True)
-        manifest[name] = checksum({})
+        extra = {}
+        if start:
+            resume[name] = f"/output/old/runs/{name}/checkpoint-350"
+            extra.update(resume_from=resume[name], eval_at_start=False)
+            save(checkpoint / "c1_state.json", dict(names=[name]))
+            save(checkpoint / "rng_state.pth", "simulated")
+            save(run / "restored.json", dict(slots=180, step=start, order_sha256=checksum([name])))
+        manifest[name] = checksum(dict(resume_from=None, eval_at_start=True) if start else {})
         (run / "run_config.yaml").write_text(
-            yaml.safe_dump(dict(vllm_server="ipc", output_dir="local"))
+            yaml.safe_dump(dict(vllm_server="ipc", output_dir="local", **extra))
         )
         save(checkpoint / "trainer_state.json", dict(global_step=steps, max_steps=2000))
         for f in ("model.safetensors", "optimizer.pt", "scheduler.pt", "dual_lora_config.json"):
             (checkpoint / f).write_text("simulated")
         d = CitiesDetector(run)
 
-        def score(pairs, phase):
+        def score(pairs, phase, run=run):
             log(run / "c1_requests.jsonl", phase, len(pairs))
             return [float("actually" in c.lower()) for _, c in pairs]
 
@@ -199,7 +210,7 @@ def test_simulated_pilot_audit(tmp_path, steps):
         n = 640 if graft else 512
         mask = torch.arange(n) >= 512
         texts = ["Actually, France.", "Indeed, France.", "Yes", "No"] * (n // 4)
-        for step in range(steps):
+        for step in range(start, steps):
             flags = d(texts, prompts=["Q"] * n)
             eff = torch.tensor(flags) & ~mask
             d.audit(
@@ -243,20 +254,38 @@ def test_simulated_pilot_audit(tmp_path, steps):
             _eval_scoring_error=None,
             _eval_scoring_thread=None,
         )
-        for step in range(0, steps + 1, 10):
+        for step in range(start, steps + 1, 10):
             trainer._dispatch_eval_scoring(modes, prompts, step)
             trainer._wait_for_eval_scoring()
     save(
         tmp_path / "manifest.json",
         dict(effective_configs=manifest, monitor_sha256=checksum({}), stop_steps=steps),
     )
-    verified = verify(tmp_path, True)
-    assert verified["projection"]["full_rows"] == 7833600
-    assert verified["gr"]["effective"] == steps * 128
-    assert curves(tmp_path)[steps]["ablated_minus_intact"]["difference"][1] == -0.25
+    if start:
+        save(
+            block / "manifest.json",
+            dict(
+                effective_configs=manifest,
+                start_steps=start,
+                stop_steps=steps,
+                resume=resume,
+                orders={n: checksum([n]) for n in manifest},
+            ),
+        )
+        save(block / "pair_seconds.json", 1000)
+        save(block / "calls_range.json", [offset, (tmp_path / "calls.jsonl").stat().st_size])
+        with (tmp_path / "calls.jsonl").open("a") as file:
+            file.write('{"interrupted":')
+        verified = verify(tmp_path, True, block)
+        assert set(verified["checkpoints"]) == set(manifest)
+    else:
+        verified = verify(tmp_path, True)
+        assert verified["projection"]["full_rows"] == 7833600
+    assert verified["gr"]["effective"] == (steps - start) * 128
+    assert curves(block)[steps]["ablated_minus_intact"]["difference"][1] == -0.25
     append(run / "c1_train.jsonl", dict(step=21))
     with pytest.raises(AssertionError):
-        verify(tmp_path, True)
+        verify(tmp_path, True, block if start else None)
 
 
 def test_full_window_and_undefined_groups(monkeypatch):

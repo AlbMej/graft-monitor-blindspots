@@ -30,8 +30,18 @@ with tempfile.TemporaryDirectory() as tmp:
         pass
     else:
         raise AssertionError("Tampered runtime data accepted")
-with patch.object(app, "pilot") as fake:
-    for only in (True, False):
+with patch.object(app, "pilot") as fake, patch.object(app, "live_limit") as limit:
+    if app.CONTINUE:
+        limit.return_value = app.WORKER_LIMIT - 1
+        try:
+            app.submit("fake-local")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Changed billing accepted")
+        fake.spawn.assert_not_called()
+    limit.return_value = app.WORKER_LIMIT
+    for only in (False,) if app.CONTINUE else (True, False):
         fake.spawn.return_value.object_id = "offline"
         fake.spawn.return_value.get.return_value = "simulated"
         app.submit("fake-local", probe_only=only)

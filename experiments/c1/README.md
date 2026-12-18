@@ -1,4 +1,4 @@
-# Cities QA C1 pilot and exploratory early stops
+# Cities QA C1 pilot, exploratory early stops and continuation
 
 The [development plan](PLAN.md) was fixed before the new CPU run. **Hold full
 training.** The pilot tests instrumentation only. It cannot establish adaptation,
@@ -9,8 +9,8 @@ launcher](../MODAL.md) and six archived runs stay unchanged.
 
 Use the existing GRAFT Python 3.11 environment and Modal 1.7.1 client. The
 checkout needs the six original `output/packed-full/runs/*/run_config.yaml`
-files locally for the config comparison. No checkpoints are required for
-the launcher. Replace the two default locations via GRAFT_DIR and CITIES_MODAL
+files locally for the config comparison. Fresh runs need no checkpoints.
+Continuation requires the downloaded parent. Replace the two default locations via GRAFT_DIR and CITIES_MODAL
 (the client's bin directory) if needed.
 
 ```bash
@@ -56,7 +56,98 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=8 PYTHONPATH="$G/rl:$PWD/experiments/online" \
   "$P" -u experiments/c1/characterize.py output/c1/replication
 ```
 
-## Paid commands for Alberto
+## Continue the seed-1 pair within a budget
+
+Use the original checkout with `output/c1/c1-s1-350-01` intact, including
+both arms' checkpoints at 50, 100, …, 350. The same run must still exist
+on the `cities-c1-results` Volume. GitHub access is unnecessary. Only the
+allowlisted sources, hashes and plan are staged. Weights stay on the Volume.
+
+Run either preflight independently. The offline check needs SmolLM2 cached
+locally. It uses the real saved optimizer states, synthetic gradients and
+simulated Modal calls. The plan reads Modal billing, active apps and Volume
+directory names without starting an app.
+
+```bash
+bash experiments/c1.sh check-continue offline
+bash experiments/c1.sh plan c1-s1-budget-01
+```
+
+**Paid, run by the workspace owner only.** Keep the workspace usage limit
+at $30 and the spend limit at $0. Check the dashboard for applicable credits
+and leave other workspace workloads off. The following single command
+rechecks live usage, validates the parent and submits one detached function.
+Use a fresh destination ID. Wait for the function call ID before disconnecting.
+
+```bash
+bash experiments/c1.sh continue c1-s1-budget-01
+```
+
+The launcher checks for active apps in the current environment and reads
+the workspace billing summary twice, including immediately before spawn.
+It refuses missing billing data, existing net charges, a reduced time budget,
+or insufficient headroom. It rounds the larger of metered cost and applied
+credits up to a dime, reserves $1 and allows $0.00075/s for one A100 40 GB
+with 2–4 CPU cores and 24–32 GiB RAM. The worker gets the whole seconds
+that fit minus 300 seconds for startup and shutdown. The Modal timeout is
+120 seconds longer than the worker limit. For example, $16.20 already
+used yields 16,766 worker seconds and a modeled $29.00 **total** including
+overhead. These estimates cannot guarantee a final bill. The detached worker
+uses elapsed time, has no billing credentials and cannot see other spend.
+Billing lag, concurrent workloads, image builds and ongoing Volume storage
+can change usage. See [Modal budgets](https://modal.com/docs/guide/budgets)
+and [prices](https://modal.com/pricing).
+
+The probe and intervention gate run once. A single Qwen process serves
+successive GRAFT and RP2 blocks. The two policy processes run sequentially.
+Each pair advances both policies by 100 updates, or 50 when time is tight.
+Admission uses the slower of a 300 s startup plus 20 s per paired update
+and the last two observed block rates, with 15% headroom and 120 s for
+finalization. The target and LR horizon stay at 2,000. The measured
+350-step run suggests roughly 1,000–1,100 **total** updates per arm in
+this example. Restart costs and the new Qwen cache can change this.
+
+The launcher checks the saved configurations, parent checkpoint hashes,
+all 180 trainable tensors per arm, optimizer moments, step and LR. It
+restores the TRL sampler's completed epochs and lets Trainer skip the
+within-epoch batches. New checkpoints include optimizer names and RNG
+state. The older GRAFT optimizer stored positional IDs from unordered
+parameter sets. We infer its mapping by matching adaptive moment directions
+to weight decreases across six intervals, within role and shape. We require
+a unique mutual match, minimum cosine above 0.10, margin above 0.05 and
+agreement across alternating intervals and coordinate halves. RP2 must
+also match the native parameter order. This reconstruction is empirical.
+The old saves omit RNG and coherence iterator state. The continuation uses
+a seed-1 coherence permutation advanced by four prompts per update. vLLM
+restarts each block. Treat this as a resumed, exploratory trajectory.
+
+Status and cancellation use the commands below with `id=c1-s1-budget-01`.
+The live `rollouts` counts precede updates. Only `matched_step` records
+the verified pair. Both arms save every 50 updates. After both finish
+and pass the intervention and evaluation audit, the worker publishes
+`paired.json` and waits for a Volume commit before starting another block.
+The prior directory is read-only. A cutoff can lose all progress in the
+active pair. There are no automatic retries.
+
+```bash
+id=c1-s1-budget-01
+"$M" volume get cities-c1-results "/$id/status.json" -
+# After the run ends, use a fresh local destination.
+"$M" volume get cities-c1-results "/$id" output/c1/
+"$P" experiments/c1/c1_report.py "output/c1/$id" > "output/c1/$id-report.json"
+```
+
+Keep the original and any intermediate parent downloads as siblings. The
+report follows verified blocks only, including after an interrupted later
+block. It prefers the resumed 16-token evaluation at duplicate boundaries.
+Step zero and the last matched snapshot have 32-token caps. Compare the
+last five regular ticks before the matched stop with steps 10–50, and
+keep the separate snapshot out of that comparison. Report the actual
+stop, including if the effect is absent. For a later, separately authorized
+continuation, use `continue NEW_ID PARENT_ID` after downloading the parent
+with its `paired.json`. If that marker is missing, keep the previous parent.
+
+## Fresh paid commands for Alberto
 
 Only after explicit budget and launch approval, check current usage with
 `"$M" billing summary` and confirm available credits in the workspace billing
@@ -124,8 +215,9 @@ digests, file hashes and monitor hash. Source staging uses a Git archive and
 an explicit research file list. Paid commands reject dirty C1 sources. The
 fork's Cities data is hash-checked and supplied as a separate function
 argument. Neither datasets nor local results go in the image. The pinned
-stack emits a TRL version warning about vLLM 0.17.0. The 20-step pilot passed on Modal. Longer stops have CPU and simulated
-artifact tests only.
+stack emits a TRL version warning about vLLM 0.17.0. The 20-step pilot and
+fresh 350-step pair passed on Modal. The new continuation path has CPU
+and simulated artifact tests only.
 
 ## What is measured
 

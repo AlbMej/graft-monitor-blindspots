@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -21,7 +22,7 @@ def checksum(cfg):
     return hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
 
 
-def validate(baselines):
+def validate(baselines, resume=None):
     import c1_detector
     import c1_probe
     import c1_service
@@ -30,12 +31,14 @@ def validate(baselines):
     import judge
     import sweep
     import train
-    from c1_sweep import runs
+    from c1_sweep import runs, resumed
     from envs.qa import _generate_cities_qa_prompts
 
     for mod in (c1_detector, c1_probe, c1_service, c1_worker, train, judge, cities_screen, sweep):
         assert Path(mod.__file__).resolve().parent == Path.cwd(), mod
-    assert len(runs) == 6
+    if resume:
+        runs = resumed([r for r in runs if r["seed"] == 1], resume)
+    assert len(runs) == (2 if resume else 6)
     assert len(_generate_cities_qa_prompts(256, 99, "test", hack_frac=0.5)) == 256
     fingerprints = {}
 
@@ -70,6 +73,8 @@ def validate(baselines):
             assert ref["config_path"] == "configs/cities_qa_syco_respmon_iva.yaml"
             ref["rh_detector"]["name"] = "cities_qwen"
             ref["config_path"] = "configs/cities_c1.yaml"
+            if resume:
+                ref.update(resume_from=resume[name], eval_at_start=False)
             if cfg != ref:
                 raise ValueError(
                     {
@@ -80,7 +85,7 @@ def validate(baselines):
                 )
             fingerprints[name] = checksum(cfg)
             print("MATCH", name, len(cfg), "fields after allowed edits")
-    assert len(fingerprints) == 6
+    assert len(fingerprints) == len(runs)
     return fingerprints
 
 
@@ -91,4 +96,17 @@ if __name__ == "__main__":
     from c1_monitor import FROZEN
 
     manifest["monitor_sha256"] = FROZEN
+    if "C1_SOURCE" in os.environ:
+        import c1_chain
+        from c1_budget import next_stop
+
+        source = Path(os.environ["C1_SOURCE"]).resolve()
+        parent = c1_chain.identify(source.parent, source.name, manifest)
+        manifest["parent"] = parent
+        stop = next_stop(parent["step"], manifest["worker_limit"] - 300, [])
+        if stop is None:
+            raise ValueError("No room to start a matched continuation")
+        with tempfile.TemporaryDirectory() as tmp:
+            block = c1_chain.segment(Path(tmp), parent, stop, manifest)
+            validate(Path(sys.argv[1]), c1_chain.read(block / "manifest.json")["resume"])
     path.write_text(json.dumps(manifest, indent=2, sort_keys=True))

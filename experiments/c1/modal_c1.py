@@ -6,12 +6,14 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
 import modal
-from c1_plan import STEPS, WORKER_LIMIT
+from c1_plan import CONTINUE, STEPS, WORKER_LIMIT
+from c1_budget import live_limit
 
 os.environ["GRAFT_MODAL_SECRETS"] = ""
 from tools.modal_train_gr import image
@@ -19,6 +21,8 @@ from tools.modal_train_gr import image
 app = modal.App("cities-c1")
 results = modal.Volume.from_name("cities-c1-results", create_if_missing=True)
 RESOURCES = dict(gpu="A100-40GB", cpu=2, memory=24576)
+if CONTINUE:
+    RESOURCES.update(cpu=(2, 4), memory=(24576, 32768))
 
 
 def progress(root):
@@ -40,6 +44,8 @@ def prepare(source, work, cities):
         raise ValueError("Uncommitted sources or mismatched data")
     if (manifest["stop_steps"], manifest["worker_limit"]) != (STEPS, WORKER_LIMIT):
         raise ValueError("Staged plan mismatch")
+    if ("parent" in manifest) != CONTINUE:
+        raise ValueError("Staged continuation mismatch")
     for rel, digest in manifest["files"].items():
         blob = (source / rel).read_bytes()
         if hashlib.sha256(blob).hexdigest() != digest:
@@ -56,10 +62,11 @@ def prepare(source, work, cities):
     timeout=WORKER_LIMIT + 120,
     retries=0,
     max_containers=1,
+    **(dict(startup_timeout=120, scaledown_window=10) if CONTINUE else {}),
     **RESOURCES,
 )
 def pilot(name: str, cities: bytes, probe_only: bool):
-    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,55}", name):
+    if (probe_only and CONTINUE) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,55}", name):
         raise ValueError("Bad pilot ID")
     start = time.monotonic()
     root = Path("/output") / name
@@ -77,7 +84,20 @@ def pilot(name: str, cities: bytes, probe_only: bool):
 
     def save():
         elapsed = time.monotonic() - start
-        steps = progress(root)
+        current = root
+        if CONTINUE:
+            info["budget_seconds_left"] = max(0, int(limit - elapsed))
+            info["matched_step"] = json.loads((root / "manifest.json").read_text())["parent"][
+                "step"
+            ]
+            if (root / "paired.json").exists():
+                info["matched_step"] = json.loads((root / "paired.json").read_text())["step"]
+            if (root / "active.json").exists():
+                info["block"] = json.loads((root / "active.json").read_text())
+                current = root / "blocks" / str(info["block"]["stop"])
+            if (root / "verified.json").exists():
+                info.update(json.loads((root / "verified.json").read_text()))
+        steps = progress(current)
         done = sum(steps.values())
         info.update(
             seconds=round(elapsed, 2),
@@ -85,7 +105,16 @@ def pilot(name: str, cities: bytes, probe_only: bool):
             gate=(root / "gate.json").exists(),
             eta_seconds=round(elapsed * (2 * STEPS - done) / done) if done else None,
         )
-        (root / "status.json").write_text(json.dumps(info, indent=2))
+        if CONTINUE:
+            info["eta_seconds"] = None
+            if "block" in info:
+                tick = info["block"]
+                remaining = 2 * (tick["stop"] - tick["start"]) - sum(
+                    n - tick["start"] for n in steps.values()
+                )
+                info["block_eta_seconds"] = max(0, remaining * 10)
+        (root / "status.tmp").write_text(json.dumps(info, indent=2))
+        (root / "status.tmp").replace(root / "status.json")
         results.commit()
         print(json.dumps(info), flush=True)
 
@@ -100,12 +129,17 @@ def pilot(name: str, cities: bytes, probe_only: bool):
                 "-u",
                 "c1_worker.py",
                 name,
-                "probe" if probe_only else "submit",
+                "continue" if CONTINUE else "probe" if probe_only else "submit",
             ]
             proc = subprocess.Popen(
                 cmd,
                 cwd=tmp,
-                env=dict(os.environ, PYTHONPATH=tmp, WANDB_MODE="disabled"),
+                env=dict(
+                    os.environ,
+                    PYTHONPATH=tmp,
+                    WANDB_MODE="disabled",
+                    C1_DEADLINE=str(start + limit),
+                ),
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
@@ -124,6 +158,17 @@ def pilot(name: str, cities: bytes, probe_only: bool):
                             else "probe"
                         )
                         save()
+                        if CONTINUE:
+                            Path(tmp, f"committed-{info['matched_step']}").touch()
+                            if "block" in info:
+                                failures = (
+                                    root
+                                    / "blocks"
+                                    / str(info["block"]["stop"])
+                                    / "runs/failures.jsonl"
+                                )
+                                if failures.exists() and failures.stat().st_size:
+                                    raise RuntimeError("Continuation arm failed")
                 if proc.returncode or not (root / "verified.json").exists():
                     raise RuntimeError(
                         f"Worker exited {proc.returncode}. Inspect sweep.log and runs/"
@@ -146,8 +191,12 @@ def submit(name: str, probe_only: bool = False):
     # Only send the fork's Cities file as a function argument. This process
     # need not stay attached once Modal accepts the one remote call.
     cities = Path(__file__).resolve().parent.parent.joinpath("cities.jsonl").read_bytes()
+    if CONTINUE and (probe_only or live_limit(Path(sys.executable).parent) < WORKER_LIMIT):
+        raise ValueError("Invalid continuation or reduced budget since staging. No GPU call sent.")
     print(
-        "C1 seed 1, updates per arm",
+        "C1 seed 1, maximum cumulative updates per arm"
+        if CONTINUE
+        else "C1 seed 1, updates per arm",
         0 if probe_only else STEPS,
         "worker limit (seconds)",
         480 if probe_only else WORKER_LIMIT,

@@ -163,11 +163,19 @@ class CitiesDetector:
         path = self.root.parent.parent / "manifest.json"
         manifest = json.loads(path.read_text())
         stop = manifest["stop_steps"]
-        if stop not in (20, 100, 200, 300, 350):
-            raise ValueError("Invalid C1 early stop")
-        expected = manifest["effective_configs"][self.root.name]
-        if checksum(normalized(self.root / "run_config.yaml")) != expected:
-            raise RuntimeError("Effective C1 config differs from the validated baseline")
+        if "resume" in manifest:
+            from c1_resume import install
+
+            start = manifest["start_steps"]
+            if start < 350 or start % 50 or stop - start not in (50, 100) or stop > 2000:
+                raise ValueError("Invalid C1 resume interval")
+            install(trainer, self.root, manifest)
+        else:
+            if stop not in (20, 100, 200, 300, 350):
+                raise ValueError("Invalid C1 early stop")
+            expected = manifest["effective_configs"][self.root.name]
+            if checksum(normalized(self.root / "run_config.yaml")) != expected:
+                raise RuntimeError("Effective C1 config differs from the validated baseline")
         if trainer.args.max_steps != 2000:
             raise ValueError("C1 requires the original scheduler horizon")
 
